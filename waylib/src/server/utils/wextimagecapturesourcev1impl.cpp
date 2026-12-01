@@ -3,24 +3,25 @@
 
 #include "wextimagecapturesourcev1impl.h"
 #include <wpointer.h>
-#include "wsurfaceitem.h"
-#include "wsgtextureprovider.h"
+#include "wbufferrenderer_p.h"
 #include "woutputrenderwindow.h"
 #include "woutput.h"
+#include "wqmlhelper_p.h"
+#include "wrenderbufferblitter.h"
 #include "wtools.h"
 #include "wayliblogging.h"
 
 #include <wlr_all.h>
 #include <wcontainerof.h>
 
-#include <memory>
+#include <QQuickItem>
+#include <QQuickWindow>
+#include <QSGNode>
+#include <private/qquickitem_p.h>
 
 extern "C" {
 #include <pixman.h>
 #include <drm_fourcc.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#include <stdlib.h>
 }
 
 WAYLIB_SERVER_BEGIN_NAMESPACE
@@ -30,87 +31,30 @@ WAYLIB_SERVER_BEGIN_NAMESPACE
 // container_of lookup is not possible; use a registry instead.
 static QHash<wlr_ext_image_capture_source_v1 *, WExtImageCaptureSourceV1Impl *> s_captureSourceMap;
 
-// Helper for constraint building
-struct ConstraintBuilder {
-    wlr_ext_image_capture_source_v1 *source;
-    WOutput *output;
-
-    ConstraintBuilder(wlr_ext_image_capture_source_v1 *src, WOutput *out)
-        : source(src), output(out) {}
-
-    void setSize(int width, int height) {
-        source->width = width;
-        source->height = height;
-    }
-
-    void buildShmFormats() {
-        auto renderer = output->renderer();
-        auto swapchain = output->swapchain();
-        uint32_t format = DRM_FORMAT_ARGB8888; // fallback
-
-        if (renderer && swapchain) {
-            if (struct wlr_buffer *buffer = wlr_swapchain_acquire(swapchain)) {
-                WBufferUnlockPtr bufferGuard(buffer);
-                WUniquePointer<wlr_texture> texture(
-                    wlr_texture_from_buffer(renderer, buffer));
-
-                if (texture) {
-                    uint32_t shm_format = wlr_texture_preferred_read_format(texture.get());
-                    if (shm_format != DRM_FORMAT_INVALID) {
-                        format = shm_format;
-                    }
-                }
-            }
-        }
-
-        // wlroots frees shm_formats with free() (ext_image_capture_source_v1),
-        // so the allocation must use the C allocator — new[]/delete[] would be
-        // an alloc/dealloc mismatch (UB, ASan alloc-dealloc-mismatch).
-        free(source->shm_formats);
-        source->shm_formats = static_cast<uint32_t*>(malloc(sizeof(uint32_t)));
-        if (source->shm_formats) {
-            source->shm_formats[0] = format;
-            source->shm_formats_len = 1;
-        } else {
-            source->shm_formats_len = 0;
-        }
-
-        qCDebug(lcWlImageCapture) << "Set SHM format:" << format;
-    }
-
-    void buildDmabufFormats() {
-        auto renderer = output->renderer();
-        auto swapchain = output->swapchain();
-
-        if (!renderer || !swapchain) return;
-
-        int drm_fd = wlr_renderer_get_drm_fd(renderer);
-        if (swapchain->allocator &&
-            (swapchain->allocator->buffer_caps & WLR_BUFFER_CAP_DMABUF) &&
-            drm_fd >= 0) {
-
-            struct stat dev_stat;
-            if (fstat(drm_fd, &dev_stat) == 0) {
-                source->dmabuf_device = dev_stat.st_rdev;
-
-                // Clean up old DMA-BUF formats
-                wlr_drm_format_set_finish(&source->dmabuf_formats);
-                source->dmabuf_formats = (struct wlr_drm_format_set){};
-
-                // Copy DMA-BUF formats from swapchain
-                for (size_t i = 0; i < swapchain->format.len; i++) {
-                    wlr_drm_format_set_add(&source->dmabuf_formats,
-                        swapchain->format.format, swapchain->format.modifiers[i]);
-                }
-                qCDebug(lcWlImageCapture) << "Set DMA-BUF constraints";
-            }
-        }
-    }
-
-    void apply() {
-        wl_signal_emit_mutable(&source->events.constraints_update, nullptr);
-    }
+struct DetachedNode {
+    QSGNode *node;
+    QSGNode *parent;
+    QSGNode *nextSibling;
 };
+
+static void detachBackgroundBlitters(QQuickItem *item, QSGRootNode *captureRoot, QList<DetachedNode> &detached)
+{
+    for (auto *child : item->childItems()) {
+        if (!qobject_cast<WRenderBufferBlitter *>(child)) {
+            detachBackgroundBlitters(child, captureRoot, detached);
+            continue;
+        }
+
+        auto *node = QQuickItemPrivate::get(child)->itemNodeInstance;
+        for (auto *ancestor = node ? node->parent() : nullptr; ancestor; ancestor = ancestor->parent()) {
+            if (ancestor == captureRoot) {
+                detached.append(DetachedNode{node, node->parent(), node->nextSibling()});
+                node->parent()->removeChildNode(node);
+                break;
+            }
+        }
+    }
+}
 
 const struct wlr_ext_image_capture_source_v1_interface WExtImageCaptureSourceV1Impl::impl = {
     .start = WExtImageCaptureSourceV1Impl::start,
@@ -120,53 +64,65 @@ const struct wlr_ext_image_capture_source_v1_interface WExtImageCaptureSourceV1I
     .get_pointer_cursor = WExtImageCaptureSourceV1Impl::get_pointer_cursor,
 };
 
-WExtImageCaptureSourceV1Impl::WExtImageCaptureSourceV1Impl(WSurfaceItemContent *surfaceContent, WOutput *output)
-    : QObject(surfaceContent) // TODO: Check if Qt object tree destruction timing is appropriate
-    , m_surfaceContent(surfaceContent)
+WExtImageCaptureSourceV1Impl::WExtImageCaptureSourceV1Impl(QQuickItem *renderRoot, WOutput *output)
+    : QObject(renderRoot)
+    , m_renderRoot(renderRoot)
     , m_output(output)
-    , m_capturing(false)
-    , m_renderEndConnection()
+    , m_resourceDestroy{{{}, handleResourceDestroy}, this}
 {
-    Q_ASSERT(m_surfaceContent);
+    Q_ASSERT(m_renderRoot);
+    Q_ASSERT(output);
+    wl_list_init(&m_resourceDestroy.listener.link);
+    connect(output, &WOutput::beforeDestroy, this, &WExtImageCaptureSourceV1Impl::handleOutputDestroy);
 
     // Initialize wlr_ext_image_capture_source_v1
     wlr_ext_image_capture_source_v1_init(&source, &impl);
     s_captureSourceMap.insert(&source, this);
+}
 
-    // Get actual surface size and set constraints directly
-    auto surface = m_surfaceContent->surface();
-    if (surface && surface->handle()) {
-        auto wlr_surface = surface->handle();
-        int width = wlr_surface->current.width;
-        int height = wlr_surface->current.height;
+bool WExtImageCaptureSourceV1Impl::accept(wlr_ext_foreign_toplevel_image_capture_source_manager_v1_request *request)
+{
+    const auto *window = qobject_cast<WOutputRenderWindow *>(m_renderRoot->window());
+    const qreal devicePixelRatio = window ? window->effectiveDevicePixelRatio() : 1.0;
+    const QSize pixelSize = (m_renderRoot->size() * devicePixelRatio).toSize();
+    const bool ready = window && configureSwapchain(pixelSize) && updateConstraints()
+        && (source.shm_formats_len > 0 || source.dmabuf_formats.len > 0);
+    m_swapchain.reset();
 
-        // Validate dimensions before setting constraints
-        if (width > 0 && height > 0) {
-            // Use constraint builder helper directly
-            ConstraintBuilder builder(&source, m_output);
-            builder.setSize(width, height);
-            builder.buildShmFormats();
-            builder.buildDmabufFormats();
-            builder.apply();
+    if (!wlr_ext_foreign_toplevel_image_capture_source_manager_v1_request_accept(request, ready ? &source : nullptr) || !ready)
+        return false;
 
-            qCDebug(lcWlImageCapture) << "Initial constraints set successfully:";
-            qCDebug(lcWlImageCapture) << "  - Width:" << width;
-            qCDebug(lcWlImageCapture) << "  - Height:" << height;
-        } else {
-            qCWarning(lcWlImageCapture) << "Invalid surface dimensions for constraints:" << width << "x" << height;
-        }
-    } else {
-        qCWarning(lcWlImageCapture) << "No valid surface available for setting initial constraints";
-    }
+    auto *resource = wl_client_get_object(request->client, request->new_id);
+    Q_ASSERT(resource);
+    wl_resource_add_destroy_listener(resource, &m_resourceDestroy.listener);
+    return true;
 }
 
 WExtImageCaptureSourceV1Impl::~WExtImageCaptureSourceV1Impl()
 {
-    if (m_capturing) {
-        qCDebug(lcWlImageCapture) << "WExtImageCaptureSourceV1Impl destroyed while capturing";
-    }
+    m_output.clear();
+    wl_list_remove(&m_resourceDestroy.listener.link);
+    wl_list_init(&m_resourceDestroy.listener.link);
+    releaseRendering();
     wlr_ext_image_capture_source_v1_finish(&source);
     s_captureSourceMap.remove(&source);
+}
+
+void WExtImageCaptureSourceV1Impl::handleResourceDestroy(wl_listener *listener, void *)
+{
+    auto *resource = W_CONTAINER_OF(listener, ResourceListener, listener);
+    wl_list_remove(&listener->link);
+    wl_list_init(&listener->link);
+    // Existing sessions may outlive the source resource that created them.
+    if (resource->owner->m_sessionCount == 0)
+        resource->owner->deleteLater();
+}
+
+void WExtImageCaptureSourceV1Impl::handleOutputDestroy()
+{
+    m_output.clear();
+    releaseRendering();
+    deleteLater();
 }
 
 void WExtImageCaptureSourceV1Impl::start(struct wlr_ext_image_capture_source_v1 *source, bool with_cursors)
@@ -178,8 +134,10 @@ void WExtImageCaptureSourceV1Impl::start(struct wlr_ext_image_capture_source_v1 
 
 void WExtImageCaptureSourceV1Impl::start(bool with_cursors)
 {
+    if (++m_sessionCount != 1 || !m_output)
+        return;
+
     // TODO: Implement cursor capture if needed
-    m_capturing = true;
     qCDebug(lcWlImageCapture) << "WExtImageCaptureSourceV1Impl::start() with_cursors:" << with_cursors;
 
     // TODO: Optimize multiple clients capturing the same window
@@ -187,38 +145,53 @@ void WExtImageCaptureSourceV1Impl::start(bool with_cursors)
     // which means multiple render listeners for the same surface. Consider implementing
     // a manager to share render events among multiple capture sources.
 
-    if (!m_surfaceContent) {
-        qCWarning(lcWlImageCapture) << "No surface content available for capture";
+    if (!m_renderRoot) {
+        qCWarning(lcWlImageCapture) << "No render root available for capture";
         return;
     }
 
-    // Get render window
-    auto textureProvider = m_surfaceContent->wTextureProvider();
-    if (!textureProvider) {
-        qCWarning(lcWlImageCapture) << "No texture provider available for start";
-        return;
-    }
-
-    auto renderWindow = textureProvider->window();
-    if (!renderWindow) {
+    m_renderWindow = qobject_cast<WOutputRenderWindow *>(m_renderRoot->window());
+    if (!m_renderWindow) {
         qCWarning(lcWlImageCapture) << "No render window available for start";
         return;
     }
 
-    // Connect to renderEnd signal
-    m_renderEndConnection = connect(renderWindow,
-                                   &WOutputRenderWindow::renderEnd,
-                                   this,
-                                   &WExtImageCaptureSourceV1Impl::handleRenderEnd,
-                                   Qt::AutoConnection);
+    if (!m_renderer) {
+        m_renderer = new WBufferRenderer(m_renderWindow->contentItem());
+        m_renderer->setCacheBuffer(false);
+        m_renderer->setVisible(false);
+        m_renderer->setOutput(m_output);
+    }
+    m_renderer->setSourceList({m_renderRoot.data()}, false);
 
-    if (!m_renderEndConnection) {
-        qCWarning(lcWlImageCapture) << "Cannot connect to render end of output render window";
+    // Render offscreen while the scene graph frame is still open, the produced
+    // buffer is exported later in handleRenderEnd().
+    if (!m_frameConnection) {
+        m_frameConnection = connect(m_renderWindow,
+                                    &QQuickWindow::afterRendering,
+                                    this,
+                                    &WExtImageCaptureSourceV1Impl::renderFrame,
+                                    Qt::DirectConnection);
+        if (!m_frameConnection) {
+            qCWarning(lcWlImageCapture) << "Cannot connect to after rendering of output render window";
+        }
     }
 
-    // If not currently rendering, trigger immediately
-    if (!renderWindow->inRendering()) {
-        QMetaObject::invokeMethod(this, &WExtImageCaptureSourceV1Impl::handleRenderEnd, Qt::AutoConnection);
+    // Connect to renderEnd signal
+    if (!m_renderEndConnection) {
+        m_renderEndConnection = connect(m_renderWindow,
+                                       &WOutputRenderWindow::renderEnd,
+                                       this,
+                                       &WExtImageCaptureSourceV1Impl::handleRenderEnd,
+                                       Qt::AutoConnection);
+        if (!m_renderEndConnection) {
+            qCWarning(lcWlImageCapture) << "Cannot connect to render end of output render window";
+        }
+    }
+
+    // Nothing is being rendered right now, make sure a frame comes.
+    if (!m_renderWindow->inRendering() && m_output) {
+        wlr_output_update_needs_frame(m_output->handle());
     }
 }
 
@@ -226,19 +199,30 @@ void WExtImageCaptureSourceV1Impl::stop(struct wlr_ext_image_capture_source_v1 *
 {
     auto *self = s_captureSourceMap.value(source);
     Q_ASSERT(self);
-    self->stop();
+    Q_ASSERT(self->m_sessionCount > 0);
+    if (--self->m_sessionCount == 0 && self->m_output) {
+        self->releaseRendering();
+        if (wl_list_empty(&self->m_resourceDestroy.listener.link))
+            self->deleteLater();
+    }
 }
 
-void WExtImageCaptureSourceV1Impl::stop()
+void WExtImageCaptureSourceV1Impl::releaseRendering()
 {
-    m_capturing = false;
-    qCDebug(lcWlImageCapture) << "WExtImageCaptureSourceV1Impl::stop()";
+    if (m_frameConnection) {
+        disconnect(m_frameConnection);
+        m_frameConnection = QMetaObject::Connection();
+    }
 
     // Disconnect render end connection
     if (m_renderEndConnection) {
         disconnect(m_renderEndConnection);
         m_renderEndConnection = QMetaObject::Connection();
     }
+
+    m_frameBuffer.reset();
+    delete m_renderer.data();
+    m_swapchain.reset();
 }
 
 void WExtImageCaptureSourceV1Impl::request_frame(struct wlr_ext_image_capture_source_v1 *source, bool schedule_frame)
@@ -252,13 +236,13 @@ void WExtImageCaptureSourceV1Impl::schedule_frame(bool schedule_frame)
 {
     qCDebug(lcWlImageCapture) << "WExtImageCaptureSourceV1Impl::schedule_frame()";
 
-    if (!m_capturing) {
+    if (m_sessionCount == 0) {
         qCWarning(lcWlImageCapture) << "schedule_frame called but not capturing";
         return;
     }
 
-    if (!m_surfaceContent) {
-        qCWarning(lcWlImageCapture) << "No surface content available for frame scheduling";
+    if (!m_renderRoot || !m_output) {
+        qCWarning(lcWlImageCapture) << "No render root available for frame scheduling";
         return;
     }
 
@@ -267,44 +251,127 @@ void WExtImageCaptureSourceV1Impl::schedule_frame(bool schedule_frame)
         wlr_output_update_needs_frame(m_output->handle());
     }
 
-    // Get render window to check if currently rendering
-    auto textureProvider = m_surfaceContent->wTextureProvider();
-    if (textureProvider) {
-        auto renderWindow = textureProvider->window();
-        if (renderWindow && !renderWindow->inRendering()) {
-            QMetaObject::invokeMethod(this, &WExtImageCaptureSourceV1Impl::handleRenderEnd, Qt::AutoConnection);
-        }
+    qCDebug(lcWlImageCapture) << "Scheduled frame capture";
+}
+
+bool WExtImageCaptureSourceV1Impl::configureSwapchain(const QSize &pixelSize)
+{
+    if (m_swapchain && QSize(m_swapchain->width, m_swapchain->height) == pixelSize)
+        return true;
+
+    auto *renderer = m_output->renderer();
+    auto *allocator = m_output->allocator();
+    if (pixelSize.isEmpty() || !allocator || !renderer || !renderer->impl->get_render_formats)
+        return false;
+
+    const auto *formats = renderer->impl->get_render_formats(renderer);
+    if (!formats)
+        return false;
+
+    const auto *format = wlr_drm_format_set_get(formats, DRM_FORMAT_ARGB8888);
+    if (!format)
+        format = wlr_drm_format_set_get(formats, DRM_FORMAT_XRGB8888);
+    if (!format)
+        return false;
+
+    m_swapchain.reset(wlr_swapchain_create(allocator, pixelSize.width(), pixelSize.height(), format));
+    return !!m_swapchain;
+}
+
+bool WExtImageCaptureSourceV1Impl::updateConstraints()
+{
+    if (!wlr_ext_image_capture_source_v1_set_constraints_from_swapchain(&source, m_swapchain.get(), m_output->renderer()))
+        return false;
+
+    m_constraintSize = QSize(m_swapchain->width, m_swapchain->height);
+    return true;
+}
+
+void WExtImageCaptureSourceV1Impl::renderFrame()
+{
+    if (m_sessionCount == 0 || !m_renderer || !m_renderWindow || !m_renderRoot || !m_output)
+        return;
+
+    auto *rootNode = WQmlHelper::getRootNode(m_renderRoot);
+    if (!rootNode)
+        return;
+
+    const qreal devicePixelRatio = m_renderWindow->effectiveDevicePixelRatio();
+    const QSize pixelSize = (m_renderRoot->size() * devicePixelRatio).toSize();
+    if (pixelSize.isEmpty())
+        return;
+
+    if (!configureSwapchain(pixelSize)) {
+        qCWarning(lcWlImageCapture) << "Failed to configure capture swapchain:" << pixelSize;
+        return;
     }
 
-    qCDebug(lcWlImageCapture) << "Scheduled frame capture";
+    WBufferUnlockPtr target(wlr_swapchain_acquire(m_swapchain.get()));
+    if (!target)
+        return;
+
+    m_renderer->beginRender(target.get(),
+                            devicePixelRatio,
+                            WBufferRenderer::RedirectOpenGLContextDefaultFrameBufferObject,
+                            WGlobal::ColorLoadPolicy::Clear);
+    if (!m_renderer->currentBuffer()) {
+        qCWarning(lcWlImageCapture) << "Failed to begin offscreen render";
+        return;
+    }
+
+    // The output pass has already drawn these nodes. Keep its side of the
+    // tree intact for the next pass by restoring them in reverse order.
+    QList<DetachedNode> backgroundBlitters;
+    detachBackgroundBlitters(m_renderRoot, rootNode, backgroundBlitters);
+
+    // Dirty notifications walk up through both renderer roots. The capture
+    // renderer consumes its flags now and the output renderer on its next draw.
+    for (auto *node = rootNode->firstChild(); node; node = node->nextSibling())
+        node->markDirty(QSGNode::DirtyForceUpdate);
+
+    m_renderer->render(0, {});
+    for (auto it = backgroundBlitters.crbegin(); it != backgroundBlitters.crend(); ++it) {
+        if (it->nextSibling)
+            it->parent->insertChildNodeBefore(it->node, it->nextSibling);
+        else
+            it->parent->appendChildNode(it->node);
+    }
+    m_renderer->endRender();
+
+    m_frameBuffer.swap(target);
 }
 
 void WExtImageCaptureSourceV1Impl::handleRenderEnd()
 {
     qCDebug(lcWlImageCapture) << "WExtImageCaptureSourceV1Impl::handleRenderEnd() - triggering frame event";
 
-    if (!m_capturing) {
+    if (m_sessionCount == 0) {
         qCWarning(lcWlImageCapture) << "handleRenderEnd called but not capturing";
         return;
     }
 
-    // Get surface size and validate it
-    QSize surfaceSize = m_surfaceContent->size().toSize();
-    if (surfaceSize.width() <= 0 || surfaceSize.height() <= 0) {
-        qCWarning(lcWlImageCapture) << "Invalid surface size for damage region:" << surfaceSize;
+    if (!m_frameBuffer) {
+        qCDebug(lcWlImageCapture) << "No rendered frame to export";
         return;
     }
 
-    // Create damage region with RAII
-    WPixmanRegion fullDamage(0, 0, surfaceSize.width(), surfaceSize.height());
+    const QSize frameSize(m_frameBuffer->width, m_frameBuffer->height);
+    if (frameSize != m_constraintSize && !updateConstraints()) {
+        qCWarning(lcWlImageCapture) << "Failed to update capture constraints:" << frameSize;
+        m_frameBuffer.reset();
+        return;
+    }
+
+    WPixmanRegion fullDamage(0, 0, frameSize.width(), frameSize.height());
 
     // Create frame event and emit
     wlr_ext_image_capture_source_v1_frame_event event {
         .damage = fullDamage.get(),
     };
     wl_signal_emit_mutable(&source.events.frame, &event);
+    m_frameBuffer.reset();
 
-    qCDebug(lcWlImageCapture) << "Frame event emitted with damage region:" << surfaceSize;
+    qCDebug(lcWlImageCapture) << "Frame event emitted with damage region:" << frameSize;
 }
 
 void WExtImageCaptureSourceV1Impl::copy_frame(struct wlr_ext_image_capture_source_v1 *source,
@@ -321,68 +388,30 @@ void WExtImageCaptureSourceV1Impl::copy_frame(wlr_ext_image_copy_capture_frame_v
 {
     qCDebug(lcWlImageCapture) << "WExtImageCaptureSourceV1Impl::copy_frame()";
 
-    if (!m_capturing) {
+    if (m_sessionCount == 0 || !m_output) {
         qCWarning(lcWlImageCapture) << "copy_frame called but not capturing";
         wlr_ext_image_copy_capture_frame_v1_fail(dst_frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED);
         return;
     }
 
-    if (!m_surfaceContent) {
-        qCWarning(lcWlImageCapture) << "No surface content available for frame copy";
-        wlr_ext_image_copy_capture_frame_v1_fail(dst_frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
-        return;
-    }
-
-    // Get texture provider
-    auto textureProvider = m_surfaceContent->wTextureProvider();
-    if (!textureProvider) {
-        qCWarning(lcWlImageCapture) << "No texture provider available";
-        wlr_ext_image_copy_capture_frame_v1_fail(dst_frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
-        return;
-    }
-
-    auto buffer = textureProvider->wlrBuffer();
-    if (!buffer) {
-        qCWarning(lcWlImageCapture) << "No internal buffer available";
-        wlr_ext_image_copy_capture_frame_v1_fail(dst_frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
-        return;
-    }
-
-    // Lock the buffer for the duration of the copy to prevent races during resize
-    if (!wlr_buffer_lock(buffer)) {
-        qCWarning(lcWlImageCapture) << "Failed to lock internal buffer";
-        wlr_ext_image_copy_capture_frame_v1_fail(dst_frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
-        return;
-    }
-    WBufferUnlockPtr bufferGuard(buffer);
-
-    // Get renderer
-    auto renderWindow = textureProvider->window();
-    if (!renderWindow) {
+    auto *renderWindow = m_renderWindow.data();
+    if (!renderWindow || !m_renderer) {
         qCWarning(lcWlImageCapture) << "No render window available";
         wlr_ext_image_copy_capture_frame_v1_fail(dst_frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
         return;
     }
 
-    auto renderer = m_output->renderer();
-    if (!renderer) {
-        qCWarning(lcWlImageCapture) << "No renderer available";
+    wlr_buffer *src = m_frameBuffer.get();
+    if (!src) {
+        qCWarning(lcWlImageCapture) << "No internal buffer available, no frame rendered yet";
         wlr_ext_image_copy_capture_frame_v1_fail(dst_frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
         return;
     }
 
-    // Prefer the client buffer source if present
-    wlr_buffer *src = buffer;
-    if (auto clientBuf = wlr_client_buffer_get(buffer)) {
-        src = clientBuf->source;
-    }
-
-    // Critical safety checks: validate all required pointers and buffers before copying
-    if (!src) {
-        qCWarning(lcWlImageCapture) << "Source buffer is null, cannot copy frame";
-        if (dst_frame) {
-            wlr_ext_image_copy_capture_frame_v1_fail(dst_frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS);
-        }
+    auto *renderer = renderWindow->renderer();
+    if (!renderer) {
+        qCWarning(lcWlImageCapture) << "No renderer available";
+        wlr_ext_image_copy_capture_frame_v1_fail(dst_frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
         return;
     }
 
@@ -394,28 +423,13 @@ void WExtImageCaptureSourceV1Impl::copy_frame(wlr_ext_image_copy_capture_frame_v
         return;
     }
 
-    // Validate buffer dimensions to prevent crashes during resize
-    if (dst_frame->buffer->width != src->width || dst_frame->buffer->height != src->height) {
-        qCWarning(lcWlImageCapture) << "Buffer size mismatch during resize (dst:" << dst_frame->buffer->width << "x" << dst_frame->buffer->height
-                                   << ", src:" << src->width << "x" << src->height << "), updating constraints";
-
-        // Update constraints when we detect a size mismatch
-        ConstraintBuilder builder(&source, m_output);
-        builder.setSize(src->width, src->height);
-        builder.buildShmFormats();
-        builder.buildDmabufFormats();
-        builder.apply();
-
-        qCDebug(lcWlImageCapture) << "Constraints updated to new size:" << src->width << "x" << src->height;
-
-        // Check again after constraints update - the client might have already provided a correctly sized buffer
-        if (dst_frame->buffer->width != src->width || dst_frame->buffer->height != src->height) {
-            qCDebug(lcWlImageCapture) << "Buffer size still mismatched after constraint update, skipping frame";
-            wlr_ext_image_copy_capture_frame_v1_fail(dst_frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS);
-            return;
-        }
-
-        qCDebug(lcWlImageCapture) << "Buffer size now matches after constraint update, proceeding with copy";
+    const QSize bufferSize(dst_frame->buffer->width, dst_frame->buffer->height);
+    const QSize frameSize(src->width, src->height);
+    if (bufferSize != frameSize) {
+        qCDebug(lcWlImageCapture) << "Client buffer size" << bufferSize
+                                 << "does not match capture frame size" << frameSize;
+        wlr_ext_image_copy_capture_frame_v1_fail(dst_frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS);
+        return;
     }
 
     // Use wlroots image copy function with validated buffers
@@ -431,23 +445,6 @@ void WExtImageCaptureSourceV1Impl::copy_frame(wlr_ext_image_copy_capture_frame_v
         qCDebug(lcWlImageCapture) << "Frame copy successful";
     } else {
         qCWarning(lcWlImageCapture) << "Failed to copy frame buffer";
-        qCWarning(lcWlImageCapture) << "Possible reasons:";
-        qCWarning(lcWlImageCapture) << "  - Buffer size mismatch";
-        qCWarning(lcWlImageCapture) << "  - Unsupported buffer format";
-        qCWarning(lcWlImageCapture) << "  - Renderer issues";
-        qCWarning(lcWlImageCapture) << "  - Memory access problems";
-
-        // Check if it's a buffer constraints issue
-        if (dst_frame->buffer && buffer) {
-            if (dst_frame->buffer->width != buffer->width ||
-                dst_frame->buffer->height != buffer->height) {
-                qCWarning(lcWlImageCapture) << "Buffer size mismatch detected, using BUFFER_CONSTRAINTS failure reason";
-                wlr_ext_image_copy_capture_frame_v1_fail(dst_frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS);
-                return;
-            }
-        }
-
-        // For other failures, use UNKNOWN reason
         wlr_ext_image_copy_capture_frame_v1_fail(dst_frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
     }
 }
